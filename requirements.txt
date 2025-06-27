@@ -1,0 +1,7 @@
+numpy
+rasterio
+tqdm
+scipy
+matplotlib
+PyQt5
+pyqtgraph

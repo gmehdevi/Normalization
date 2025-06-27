@@ -1,0 +1,11 @@
+{
+  "reference_image": "/media/bob/49cebfbd-1ad7-4b47-9f6f-45b353986c07/mosaics/mosaic_7.tif",
+  "target_image": "/mnt/Gabriel/Ortofoto/vls_all_5514.tif",
+  "cloud_mask": "",
+  "shadow_mask": "",
+  "window_size": 512,
+  "sigma": 2.0,
+  "clip_min": 0.0,
+  "clip_max": 100.0,
+  "output": "/home/bob/Desktop/Normalisation/out.tif"
+}
