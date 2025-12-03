@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import os
 import json
 import numpy as np
@@ -21,8 +22,19 @@ from Compute import (
     create_mapping_functions,
     apply_mapping_to_window_with_mask,
     normalize_image_preview,
-    compute_normalized_histograms
+    compute_normalized_histograms,
+    resolve_nodata_values
 )
+
+
+def _valid_pixels(arr, nodata):
+    if nodata is None:
+        return np.ones(arr.shape, dtype=bool)
+    if isinstance(nodata, float) and math.isnan(nodata):
+        if np.issubdtype(arr.dtype, np.floating):
+            return ~np.isnan(arr)
+        return np.ones(arr.shape, dtype=bool)
+    return arr != nodata
 
 
 class ComputeWorker(QThread):
@@ -42,15 +54,6 @@ class ComputeWorker(QThread):
         finally:
             self.finished.emit()
 
-
-from PyQt5.QtCore import QThread, pyqtSignal, Qt
-import os
-import json
-import numpy as np
-import rasterio
-from tqdm import tqdm
-
-nodata_value = 0
 
 class ApplyWorker(QThread):
     progress = pyqtSignal(str)
@@ -81,6 +84,9 @@ class ApplyWorker(QThread):
         with rasterio.open(self.args['target_image']) as img:
             rows = range(0, img.height, self.args['window_size'])
             cols = range(0, img.width,  self.args['window_size'])
+            nodata_values = resolve_nodata_values(img)
+            finite_nodata = [nv for nv in nodata_values if nv is not None and not (isinstance(nv, float) and math.isnan(nv))]
+            profile_nodata = finite_nodata[0] if finite_nodata else None
 
             profile = img.profile.copy()
             profile.update(
@@ -92,7 +98,7 @@ class ApplyWorker(QThread):
                 tiled=True,
                 blockxsize=self.args['window_size'],
                 blockysize=self.args['window_size'],
-                nodata=nodata_value
+                nodata=profile_nodata
             )
 
             total_tiles = len(rows) * len(cols)
@@ -120,15 +126,28 @@ class ApplyWorker(QThread):
                         )
 
                         block = img.read(window=win)
+                        mask = img.read_masks(window=win) > 0
 
                         matched = apply_mapping_to_window_with_mask(
                             block,
-                            np.ones((win.height, win.width), dtype=bool),
-                            mp
+                            mask,
+                            mp,
+                            nodata_values=nodata_values
                         )
 
-                        stretched = np.full_like(matched, nodata_value, dtype=np.uint16)
+                        stretched = np.empty_like(matched, dtype=np.uint16)
                         for b in range(matched.shape[0]):
+                            nodata = nodata_values[b] if b < len(nodata_values) else None
+                            fill = nodata
+                            if fill is None or (isinstance(fill, float) and math.isnan(fill)):
+                                fill = 0
+                            stretched[b].fill(fill)
+
+                            band_mask = mask[b].astype(bool)
+                            valid = band_mask & _valid_pixels(matched[b], nodata)
+                            if not np.any(valid):
+                                continue
+
                             channel = matched[b].astype(np.float32)
                             gd = global_disp.get(f"band_{b+1}", {})
                             lo = gd.get('v_min', 0)
@@ -137,9 +156,9 @@ class ApplyWorker(QThread):
                             if hi > lo:
                                 norm = (channel - lo) / (hi - lo + 1e-6)
                                 scaled = np.clip(norm, 0, 1) * 255.0
-                                stretched[b] = scaled.astype(np.uint16)
+                                stretched[b][valid] = scaled[valid].astype(np.uint16)
                             else:
-                                stretched[b] = matched[b]
+                                stretched[b][valid] = matched[b][valid]
 
                         dst.write(stretched, window=win)
                         pbar.update()
@@ -160,9 +179,20 @@ class PreviewWindow(QWidget):
         self.global_disp = p.get('global_display', {})
 
         with rasterio.open(self.args['target_image']) as ds:
-            self.max_w, self.max_h = ds.width, ds.height
+            self.tgt_w, self.tgt_h = ds.width, ds.height
+            self.target_nodata = resolve_nodata_values(ds)
 
-        self.size = min(self.args['window_size'], 512, self.max_w, self.max_h)
+        with rasterio.open(self.args['reference_image']) as ref:
+            self.ref_w, self.ref_h = ref.width, ref.height
+
+        self.size = min(
+            self.args['window_size'],
+            512,
+            self.tgt_w,
+            self.tgt_h,
+            self.ref_w,
+            self.ref_h
+        )
         self.step = self.size // 2
         self.off_t   = [0, 0]
         self.off_ref = [0, 0]
@@ -213,18 +243,20 @@ class PreviewWindow(QWidget):
             return super().keyPressEvent(ev)
 
         if self.active in ("original", "normalized"):
-            self.off_t[0] = np.clip(self.off_t[0] + dx, 0, self.max_w - self.size)
-            self.off_t[1] = np.clip(self.off_t[1] + dy, 0, self.max_h - self.size)
+            self.off_t[0] = np.clip(self.off_t[0] + dx, 0, self.tgt_w - self.size)
+            self.off_t[1] = np.clip(self.off_t[1] + dy, 0, self.tgt_h - self.size)
         else:
-            self.off_ref[0] = np.clip(self.off_ref[0] + dx, 0, self.max_w - self.size)
-            self.off_ref[1] = np.clip(self.off_ref[1] + dy, 0, self.max_h - self.size)
+            self.off_ref[0] = np.clip(self.off_ref[0] + dx, 0, self.ref_w - self.size)
+            self.off_ref[1] = np.clip(self.off_ref[1] + dy, 0, self.ref_h - self.size)
 
         self._update_pixmaps()
 
     def _read_tile(self, path, offset):
         with rasterio.open(path) as ds:
             win = rasterio.windows.Window(offset[0], offset[1], self.size, self.size)
-            return ds.read(window=win)
+            data = ds.read(window=win)
+            mask = ds.read_masks(window=win) > 0
+            return data, mask
 
     def _to_rgb_pix(self, arr):
         if arr.shape[0] >= 3:
@@ -252,9 +284,14 @@ class PreviewWindow(QWidget):
         return QPixmap.fromImage(qimg).scaled(self.size, self.size, Qt.KeepAspectRatio)
 
     def _update_pixmaps(self):
-        t = self._read_tile(self.args['target_image'],    self.off_t)
-        r = self._read_tile(self.args['reference_image'], self.off_ref)
-        n = normalize_image_preview(t, self.mapping)
+        t, t_mask = self._read_tile(self.args['target_image'],    self.off_t)
+        r, _      = self._read_tile(self.args['reference_image'], self.off_ref)
+        n = normalize_image_preview(
+            t,
+            self.mapping,
+            nodata_values=self.target_nodata,
+            window_mask=t_mask
+        )
 
         self.original_pix  .setPixmap(self._to_rgb_pix(t))
         self.normalized_pix.setPixmap(self._to_rgb_pix(n))
